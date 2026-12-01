@@ -4,7 +4,8 @@
  *
  * Runs inside WordPress through WP-CLI and prints a JSON inventory of everything that can be checked
  * against VulLink (core, plugins incl. inactive and must-use, themes, PHP, web server, MySQL/MariaDB,
- * distro packages, bundled Composer libraries) plus integrity and configuration findings.
+ * distro packages, bundled Composer and JavaScript libraries) plus integrity and configuration facts. It does not judge
+ * them: the rules that turn facts into findings live in VulLink-Crawler (rules/default.yaml).
  *
  * Recommended: run it over SSH from your own machine, so neither this file nor the inventory is ever
  * stored on the server:
@@ -133,16 +134,6 @@ $inventory = array(
 );
 
 /* ------------------------------------------------------------------ helpers */
-
-function vl_finding( &$inv, $id, $title, $severity, $location, $detail = '' ) {
-	$inv['findings'][] = array(
-		'id'       => $id,
-		'title'    => $title,
-		'severity' => $severity,
-		'url'      => $location,
-		'detail'   => $detail,
-	);
-}
 
 function vl_component( &$inv, $type, $slug, $name, $version, $source, $details = array(), $notes = array() ) {
 	$inv['components'][] = array(
@@ -354,31 +345,145 @@ function vl_distro_note( $pkg, $distro ) {
 
 /* ------------------------------------------------------------------ PHP */
 
-$php_pkg = vl_package_version( $inventory, array( 'php' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION, 'php-common', 'php' ) );
-vl_component( $inventory, 'server', 'php', 'PHP', PHP_VERSION, 'PHP_VERSION (CLI)',
-	array( 'sapi' => PHP_SAPI, 'package' => $php_pkg ),
-	array_merge(
-		array( 'Version of the PHP binary running WP-CLI. The web server may use a different PHP (e.g. php-fpm of another version); compare with Tools > Site Health > Info > Server.' ),
-		vl_distro_note( $php_pkg, $distro )
-	) );
+/*
+ * WP-CLI runs the CLI PHP binary; the website may be served by another PHP (php-fpm pool of another
+ * version, cPanel/Plesk handler, LiteSpeed lsphp). Evidence, strongest first:
+ *   1. X-Powered-By header of a loopback request to the site (only if expose_php is on)
+ *   2. PHP handler in .htaccess (cPanel/CloudLinux: application/x-httpd-ea-php82)
+ *   3. PHP socket/handler named in the web server config that serves this WordPress folder
+ *   4. Apache mod_php module
+ *   5. the only running php-fpm master process
+ * A branch ("8.2") is resolved to the exact version by asking that branch's binary.
+ */
+function vl_php_branch_from( $text ) {
+	if ( preg_match( '/(?:ea-|alt-|ls)?php-?([5-9])\.?(\d{1,2})(?=[-_.\/\s;"\'\)]|$)/i', (string) $text, $m ) ) {
+		return $m[1] . '.' . $m[2];
+	}
+	return null;
+}
+
+function vl_php_exact( $branch ) {
+	if ( $branch === PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION ) {
+		return PHP_VERSION;
+	}
+	$compact = str_replace( '.', '', $branch );
+	$bins    = array( "php$branch", "php-fpm$branch", "/usr/sbin/php-fpm$branch", "/opt/cpanel/ea-php$compact/root/usr/bin/php",
+		"/opt/alt/php$compact/usr/bin/php", "/usr/local/lsws/lsphp$compact/bin/php", "/opt/remi/php$compact/root/usr/bin/php",
+		"/opt/plesk/php/$branch/bin/php" );
+	foreach ( $bins as $bin ) {
+		$ver = vl_first_match( '/PHP (\d+\.\d+\.\d+)/', vl_shell( escapeshellcmd( $bin ) . ' -v' ) );
+		if ( $ver && 0 === strpos( $ver, $branch . '.' ) ) {
+			return $ver;
+		}
+	}
+	return null;
+}
+
+$web_php = array();
+$loopback = wp_remote_get( home_url( '/' ), array(
+	'timeout'     => 10,
+	'redirection' => 0, // the first answer comes from this site's PHP; a redirect may lead to a CDN or another host
+	'sslverify'   => apply_filters( 'https_local_ssl_verify', false ), // same as WordPress' own loopback checks
+) );
+if ( is_wp_error( $loopback ) ) {
+	$inventory['errors'][] = 'Loopback request to the site failed: ' . $loopback->get_error_message();
+} else {
+	$xpb = (string) wp_remote_retrieve_header( $loopback, 'x-powered-by' );
+	if ( preg_match( '#PHP/(\d+\.\d+\.\d+)#', $xpb, $m ) ) {
+		$web_php[] = array( 'version' => $m[1], 'branch' => null, 'source' => 'X-Powered-By of a request to ' . home_url( '/' ), 'confidence' => 'high' );
+	}
+}
+foreach ( array( ABSPATH . '.htaccess', dirname( ABSPATH ) . '/.htaccess' ) as $htaccess ) {
+	if ( is_readable( $htaccess ) && preg_match( '/^\s*(?:AddHandler|SetHandler|AddType)\s+[^\n]*x-httpd-(?:ea-|alt-)?(php[^\s]*)/mi', (string) file_get_contents( $htaccess ), $m ) ) {
+		$branch = vl_php_branch_from( $m[1] );
+		if ( $branch ) {
+			$web_php[] = array( 'version' => null, 'branch' => $branch, 'source' => "PHP handler in $htaccess", 'confidence' => 'high' );
+		}
+	}
+}
+$conf_dirs = array_values( array_filter( array( '/etc/nginx', '/etc/apache2', '/etc/httpd', '/usr/local/lsws/conf', '/usr/local/apache/conf', '/etc/php' ), 'is_dir' ) );
+if ( $conf_dirs ) {
+	$site_dir = rtrim( ABSPATH, '/' );
+	$files    = vl_shell( 'grep -rlsF ' . escapeshellarg( $site_dir ) . ' ' . implode( ' ', array_map( 'escapeshellarg', $conf_dirs ) ) );
+	foreach ( array_filter( explode( "\n", (string) $files ) ) as $file ) {
+		if ( ! is_file( $file ) || ! is_readable( $file ) || filesize( $file ) > 1048576 ) {
+			continue;
+		}
+		$text   = (string) file_get_contents( $file );
+		$branch = 0 === strpos( $file, '/etc/php/' ) ? vl_php_branch_from( str_replace( '/etc/php/', 'php', $file ) ) // fpm pool for this folder
+			: ( preg_match( '/(?:fastcgi_pass|proxy:unix:|SetHandler|lsapi|AddHandler|extprocessor)[^\n]*/i', $text, $m ) ? vl_php_branch_from( $m[0] ) : null );
+		if ( $branch ) {
+			$web_php[] = array( 'version' => null, 'branch' => $branch, 'source' => "web server/PHP config for this folder: $file", 'confidence' => 'medium' );
+		}
+	}
+}
+$modules = vl_shell( 'apache2ctl -M 2>/dev/null || httpd -M 2>/dev/null' );
+if ( $modules && preg_match( '/php\d*_module/', $modules ) ) {
+	$libphp = array_merge( glob( '/usr/lib/apache2/modules/libphp*.so' ) ?: array(), glob( '/usr/lib64/httpd/modules/libphp*.so' ) ?: array(),
+		glob( '/usr/local/apache2/modules/libphp*.so' ) ?: array() );
+	$branch = $libphp ? vl_php_branch_from( basename( $libphp[0] ) ) : null;
+	$web_php[] = array( 'version' => $branch ? null : PHP_VERSION, 'branch' => $branch, 'confidence' => 'medium',
+		'source' => 'Apache mod_php' . ( $libphp ? ' (' . $libphp[0] . ')' : ' (same build as the CLI)' ) );
+}
+$masters = array();
+foreach ( explode( "\n", (string) vl_shell( 'ps -eo args' ) ) as $line ) {
+	if ( preg_match( '/php-fpm[^:]*: master process \(([^)]+)\)/', $line, $m ) ) {
+		$masters[ $m[1] ] = vl_php_branch_from( $m[1] ) ?: vl_php_branch_from( $line );
+	}
+}
+if ( 1 === count( $masters ) ) {
+	$conf      = key( $masters );
+	$web_php[] = array( 'version' => current( $masters ) ? null : vl_first_match( '/PHP (\d+\.\d+\.\d+)/', vl_shell( 'php-fpm -v' ) ),
+		'branch' => current( $masters ), 'source' => "only running php-fpm ($conf)", 'confidence' => 'low' );
+}
+foreach ( $web_php as &$candidate ) {
+	if ( ! $candidate['version'] && $candidate['branch'] ) {
+		$candidate['version'] = vl_php_exact( $candidate['branch'] );
+	}
+}
+unset( $candidate );
+
+$web_selected = null;
+foreach ( $web_php as $candidate ) {
+	if ( $candidate['version'] || $candidate['branch'] ) {
+		$web_selected = $candidate;
+		break;
+	}
+}
+$cli_branch = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+$php_notes  = array();
+$php_ver    = PHP_VERSION;
+$php_source = 'PHP_VERSION (CLI)';
+if ( $web_selected && $web_selected['version'] ) {
+	$php_ver    = $web_selected['version'];
+	$php_source = $web_selected['source'];
+	if ( $php_ver !== PHP_VERSION ) {
+		$php_notes[] = 'The website uses PHP ' . $php_ver . ' (' . $web_selected['source'] . '); WP-CLI runs PHP ' . PHP_VERSION . '.';
+	}
+} elseif ( $web_selected ) {
+	$php_notes[] = 'The website probably uses PHP ' . $web_selected['branch'] . ' (' . $web_selected['source'] . '), but its exact version could not be determined; the version shown is the CLI\'s (' . PHP_VERSION . ').';
+} else {
+	$php_notes[] = 'Version of the PHP binary running WP-CLI; the PHP used by the website could not be determined (compare with Tools > Site Health > Info > Server).';
+}
+$php_branch = implode( '.', array_slice( explode( '.', $php_ver ), 0, 2 ) );
+$php_pkg    = vl_package_version( $inventory, array( 'php' . $php_branch . '-fpm', 'php' . $php_branch, 'php-common', 'php' ) );
+vl_component( $inventory, 'server', 'php', 'PHP', $php_ver, $php_source,
+	array( 'sapi' => PHP_SAPI, 'package' => $php_pkg, 'cliVersion' => PHP_VERSION, 'webCandidates' => $web_php ),
+	array_merge( $php_notes, vl_distro_note( $php_pkg, $distro ) ) );
 
 $inventory['environment']['php'] = array(
 	'version'           => PHP_VERSION,
+	'webVersion'        => $web_selected ? ( $web_selected['version'] ? $web_selected['version'] : $web_selected['branch'] ) : null,
+	'webCandidates'     => $web_php,
 	'extensions'        => get_loaded_extensions(),
 	'expose_php'        => ini_get( 'expose_php' ),
 	'display_errors'    => ini_get( 'display_errors' ),
 	'allow_url_include' => ini_get( 'allow_url_include' ),
 	'allow_url_fopen'   => ini_get( 'allow_url_fopen' ),
 	'disable_functions' => ini_get( 'disable_functions' ),
+	'session.cookie_secure'   => ini_get( 'session.cookie_secure' ),
+	'session.cookie_httponly' => ini_get( 'session.cookie_httponly' ),
 );
-if ( version_compare( PHP_VERSION, '8.1', '<' ) ) {
-	vl_finding( $inventory, 'php-eol', 'PHP ' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . ' no longer receives security fixes', 'high', 'PHP',
-		'Upgrade to a supported PHP branch.' );
-}
-if ( filter_var( ini_get( 'allow_url_include' ), FILTER_VALIDATE_BOOLEAN ) ) {
-	vl_finding( $inventory, 'php-allow-url-include', 'allow_url_include is enabled', 'high', 'php.ini',
-		'Turns local file inclusion bugs into remote code execution.' );
-}
 
 /* ------------------------------------------------------------------ database server */
 
@@ -463,6 +568,123 @@ foreach ( $lib_roots as $root ) {
 	}
 }
 
+/*
+ * JavaScript libraries bundled in plugins/themes (the same approach as retire.js). Three ways, strongest first:
+ *   banner   regex on the first 4 KB (license comment, e.g. "/*! jQuery v3.5.1")
+ *   content  for files whose name contains `hint`: regex on the whole file (minified builds without banner)
+ *   file     version in the file name ("jquery-3.5.1.min.js"), using `hint` as the name
+ * Keys are npm package names, which is how VulLink stores their advisories (GitHub Advisory Database, npm).
+ * Keep the list in sync with NPM_PACKAGES in VulLink-Data-Pipeline/sources/ghsa.py (a test checks it).
+ */
+$vl_v  = '(\d+\.\d+\.\d+)';
+$vl_js_signatures = array(
+	'jquery'              => array( 'banner' => "/(?:\/\*!?|^\s*\*)\s*jQuery (?:JavaScript Library )?v{$vl_v}/m", 'hint' => 'jquery' ),
+	'jquery-ui'           => array( 'banner' => "/jQuery UI - v{$vl_v}/", 'hint' => 'jquery-ui' ),
+	'jquery-migrate'      => array( 'banner' => "/jQuery Migrate (?:- )?v{$vl_v}/", 'hint' => 'jquery-migrate' ),
+	'jquery-validation'   => array( 'banner' => "/jQuery Validation Plugin - v{$vl_v}/", 'hint' => 'jquery.validate' ),
+	'bootstrap'           => array( 'banner' => "/Bootstrap v{$vl_v}/", 'hint' => 'bootstrap' ),
+	'popper.js'           => array( 'banner' => "/Popper\.js v{$vl_v}/", 'hint' => 'popper' ),
+	'@popperjs/core'      => array( 'banner' => "/@popperjs\/core v{$vl_v}/" ),
+	'lodash'              => array( 'banner' => "/@license\s+Lodash[\s\S]{0,600}?VERSION\s*=\s*['\"]{$vl_v}/", 'hint' => 'lodash',
+		'content' => "/VERSION\s*=\s*['\"]{$vl_v}['\"]/" ),
+	'underscore'          => array( 'banner' => "/\/\/\s+Underscore\.js {$vl_v}/", 'hint' => 'underscore' ),
+	'backbone'            => array( 'banner' => "/\/\/\s+Backbone\.js {$vl_v}/", 'hint' => 'backbone',
+		'content' => "/VERSION\s*=\s*['\"]{$vl_v}['\"]/" ),
+	'moment'              => array( 'banner' => "/moment\.js\s*\/\/! version : {$vl_v}/", 'hint' => 'moment',
+		'content' => "/\.version\s*=\s*['\"]{$vl_v}['\"]/" ),
+	'handlebars'          => array( 'banner' => "/handlebars v{$vl_v}/i", 'hint' => 'handlebars' ),
+	'vue'                 => array( 'banner' => "/Vue\.js v{$vl_v}/", 'hint' => 'vue' ),
+	'angular'             => array( 'banner' => "/AngularJS v{$vl_v}/", 'hint' => 'angular' ),
+	'react'               => array( 'banner' => "/@license React v{$vl_v}/" ),
+	'dompurify'           => array( 'banner' => "/@license DOMPurify {$vl_v}/", 'hint' => 'purify',
+		'content' => "/\.version\s*=\s*['\"]{$vl_v}['\"]/" ),
+	'select2'             => array( 'banner' => "/Select2 {$vl_v}/", 'hint' => 'select2' ),
+	'chart.js'            => array( 'banner' => "/Chart\.js v{$vl_v}/", 'hint' => 'chart' ),
+	'swiper'              => array( 'banner' => "/Swiper {$vl_v}/", 'hint' => 'swiper' ),
+	'slick-carousel'      => array( 'banner' => "/\|___\/[\s\S]{0,200}?Version: {$vl_v}/", 'hint' => 'slick' ),
+	'owl.carousel'        => array( 'banner' => "/Owl Carousel v{$vl_v}/", 'hint' => 'owl.carousel' ),
+	'magnific-popup'      => array( 'banner' => "/Magnific Popup - v{$vl_v}/", 'hint' => 'magnific-popup' ),
+	'isotope-layout'      => array( 'banner' => "/Isotope (?:PACKAGED )?v{$vl_v}/", 'hint' => 'isotope' ),
+	'masonry-layout'      => array( 'banner' => "/Masonry (?:PACKAGED )?v{$vl_v}/", 'hint' => 'masonry' ),
+	'imagesloaded'        => array( 'banner' => "/imagesLoaded (?:PACKAGED )?v{$vl_v}/", 'hint' => 'imagesloaded' ),
+	'flickity'            => array( 'banner' => "/Flickity (?:PACKAGED )?v{$vl_v}/", 'hint' => 'flickity' ),
+	'sweetalert2'         => array( 'banner' => "/sweetalert2 v{$vl_v}/i", 'hint' => 'sweetalert2',
+		'content' => "/\.version\s*=\s*['\"]{$vl_v}['\"]/" ),
+	'datatables.net'      => array( 'banner' => "/DataTables {$vl_v}/", 'hint' => 'datatables' ),
+	'@fancyapps/fancybox' => array( 'banner' => "/fancyBox v{$vl_v}/", 'hint' => 'fancybox' ),
+	'clipboard'           => array( 'banner' => "/clipboard\.js v{$vl_v}/", 'hint' => 'clipboard' ),
+	'video.js'            => array( 'banner' => "/Video\.js {$vl_v}/", 'hint' => 'video' ),
+	'js-cookie'           => array( 'banner' => "/JavaScript Cookie v{$vl_v}/", 'hint' => 'js.cookie' ),
+	'photoswipe'          => array( 'banner' => "/PhotoSwipe - v{$vl_v}/", 'hint' => 'photoswipe' ),
+	'lightbox2'           => array( 'banner' => "/Lightbox v{$vl_v}/", 'hint' => 'lightbox' ),
+	'axios'               => array( 'banner' => "/axios v{$vl_v}/i", 'hint' => 'axios' ),
+);
+$vl_js_max_files   = 3000;    // per plugin/theme
+$vl_js_max_content = 2097152; // whole-file reads only for files named after a library, up to 2 MB
+
+/** [library, version] pairs found in one JS file. */
+function vl_js_detect( $path, $signatures, $max_content ) {
+	$hits = array();
+	$head = (string) @file_get_contents( $path, false, null, 0, 4096 );
+	foreach ( $signatures as $lib => $sig ) {
+		if ( preg_match( $sig['banner'], $head, $m ) ) {
+			$hits[ $lib ] = $m[1];
+		}
+	}
+	if ( $hits ) {
+		return $hits;
+	}
+	$base = strtolower( basename( $path ) );
+	foreach ( $signatures as $lib => $sig ) {
+		if ( empty( $sig['hint'] ) || 0 !== strpos( $base, $sig['hint'] ) ) {
+			continue;
+		}
+		// "jquery-3.5.1.min.js", "jquery.min.3.5.1.js" (but not "jquery-ui-..." for jquery: the version must follow the hint)
+		if ( preg_match( '/^' . preg_quote( $sig['hint'], '/' ) . '[.-](?:min[.-])?v?(\d+\.\d+\.\d+)(?:[.-]min)?\.js$/', $base, $m ) ) {
+			$hits[ $lib ] = $m[1];
+		} elseif ( ! empty( $sig['content'] ) && filesize( $path ) <= $max_content
+			&& preg_match( $sig['content'], (string) file_get_contents( $path ), $m ) ) {
+			$hits[ $lib ] = $m[1];
+		}
+	}
+	return $hits;
+}
+
+foreach ( $lib_roots as $root ) {
+	$owner = ( 0 === strpos( $root, WP_PLUGIN_DIR ) ? 'plugin:' : 'theme:' ) . basename( $root );
+	$found = array();
+	$seen  = 0;
+	$it    = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ) );
+	foreach ( $it as $file ) {
+		$name = $file->getFilename();
+		if ( 'package.json' === $name && false !== strpos( $file->getPath(), '/node_modules/' ) ) {
+			// a shipped node_modules folder: exact name and version
+			$pkg = json_decode( (string) file_get_contents( $file->getPathname(), false, null, 0, 65536 ), true );
+			if ( isset( $pkg['name'], $pkg['version'] ) && is_string( $pkg['name'] ) && is_string( $pkg['version'] ) ) {
+				$found[ $pkg['name'] . '@' . $pkg['version'] ] = array( $pkg['name'], $pkg['version'], $file->getPathname() );
+			}
+			continue;
+		}
+		if ( '.js' !== substr( $name, -3 ) || ++$seen > $vl_js_max_files ) {
+			continue;
+		}
+		foreach ( vl_js_detect( $file->getPathname(), $vl_js_signatures, $vl_js_max_content ) as $lib => $ver ) {
+			if ( ! isset( $found[ "$lib@$ver" ] ) ) {
+				$found[ "$lib@$ver" ] = array( $lib, $ver, $file->getPathname() );
+			}
+		}
+	}
+	foreach ( $found as $lib ) {
+		$inventory['libraries'][] = array(
+			'ecosystem' => 'npm',
+			'name'      => $lib[0],
+			'version'   => $lib[1],
+			'in'        => $owner,
+			'file'      => substr( $lib[2], strlen( $root ) + 1 ),
+		);
+	}
+}
+
 /* ------------------------------------------------------------------ integrity */
 
 if ( $vl_skip_checksums ) {
@@ -471,10 +693,6 @@ if ( $vl_skip_checksums ) {
 	$core = WP_CLI::runcommand( 'core verify-checksums', array( 'return' => 'all', 'exit_error' => false, 'launch' => false ) );
 	$core_msgs = array_values( array_filter( array_map( 'trim', explode( "\n", $core->stderr ) ) ) );
 	$inventory['integrity']['core'] = array( 'ok' => 0 === (int) $core->return_code, 'messages' => array_slice( $core_msgs, 0, 50 ) );
-	if ( 0 !== (int) $core->return_code ) {
-		vl_finding( $inventory, 'core-checksums', 'WordPress core files differ from wordpress.org', 'high', ABSPATH,
-			implode( ' | ', array_slice( $core_msgs, 0, 5 ) ) );
-	}
 
 	$plugin_check = WP_CLI::runcommand( 'plugin verify-checksums --all --format=json',
 		array( 'return' => 'all', 'exit_error' => false, 'launch' => false ) );
@@ -484,16 +702,6 @@ if ( $vl_skip_checksums ) {
 		'mismatches' => is_array( $mismatches ) ? array_slice( $mismatches, 0, 200 ) : array(),
 		'messages'   => array_slice( array_values( array_filter( array_map( 'trim', explode( "\n", $plugin_check->stderr ) ) ) ), 0, 50 ),
 	);
-	if ( is_array( $mismatches ) && $mismatches ) {
-		$by_plugin = array();
-		foreach ( $mismatches as $m ) {
-			$by_plugin[ $m['plugin_name'] ] = ( isset( $by_plugin[ $m['plugin_name'] ] ) ? $by_plugin[ $m['plugin_name'] ] : 0 ) + 1;
-		}
-		foreach ( $by_plugin as $plugin => $count ) {
-			vl_finding( $inventory, 'plugin-checksums', "Plugin files differ from wordpress.org: $plugin", 'high',
-				WP_PLUGIN_DIR . "/$plugin", "$count file(s) added, removed or modified - check for backdoors." );
-		}
-	}
 }
 
 // PHP files in uploads are a classic web shell indicator (uploads should only hold media).
@@ -510,10 +718,6 @@ if ( ! empty( $uploads['basedir'] ) && is_dir( $uploads['basedir'] ) ) {
 		}
 	}
 	$inventory['integrity']['phpInUploads'] = $php_in_uploads;
-	if ( $php_in_uploads ) {
-		vl_finding( $inventory, 'php-in-uploads', 'PHP files found in the uploads folder', 'high', $uploads['basedir'],
-			count( $php_in_uploads ) . ' file(s), e.g. ' . implode( ', ', array_slice( $php_in_uploads, 0, 5 ) ) . ' - common web shell location.' );
-	}
 }
 
 /* ------------------------------------------------------------------ configuration */
@@ -532,46 +736,18 @@ $config      = array(
 	'xmlrpc_enabled'             => (bool) apply_filters( 'xmlrpc_enabled', true ),
 	'auto_update_plugins'        => count( (array) get_site_option( 'auto_update_plugins', array() ) ),
 );
-$inventory['environment']['wpConfig'] = $config;
-
-if ( $config['WP_DEBUG'] && $config['WP_DEBUG_DISPLAY'] ) {
-	vl_finding( $inventory, 'debug-display', 'WP_DEBUG is on and errors are displayed', 'medium', $config_file,
-		'Error messages leak paths and internals to visitors. Set WP_DEBUG_DISPLAY to false on production.' );
-}
-if ( true === $config['WP_DEBUG_LOG'] && file_exists( WP_CONTENT_DIR . '/debug.log' ) ) {
-	vl_finding( $inventory, 'debug-log-public-path', 'debug.log is written to wp-content (publicly reachable path)', 'medium',
-		WP_CONTENT_DIR . '/debug.log', 'Set WP_DEBUG_LOG to a path outside the web root or block access to it.' );
-}
-if ( ! $config['DISALLOW_FILE_EDIT'] && ! $config['DISALLOW_FILE_MODS'] ) {
-	vl_finding( $inventory, 'file-edit-enabled', 'Plugin/theme file editor is enabled', 'low', $config_file,
-		'An attacker with an admin login can run arbitrary PHP via the editor. Set DISALLOW_FILE_EDIT to true.' );
-}
-if ( 'wp_' === $wpdb->base_prefix ) {
-	vl_finding( $inventory, 'default-table-prefix', 'Default database table prefix wp_', 'info', $config_file,
-		'Only marginal hardening value; mentioned for completeness.' );
-}
-if ( $config['xmlrpc_enabled'] ) {
-	vl_finding( $inventory, 'xmlrpc-enabled', 'XML-RPC is enabled', 'low', 'xmlrpc.php',
-		'Brute-force amplification and pingback abuse if not needed (Jetpack and some apps need it).' );
-}
+// Salt/key names that are missing or still the sample value (names only, never the values).
+$config['default_salts'] = array();
 foreach ( array( 'AUTH_KEY', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY', 'NONCE_KEY', 'AUTH_SALT', 'SECURE_AUTH_SALT', 'LOGGED_IN_SALT', 'NONCE_SALT' ) as $salt ) {
 	if ( ! defined( $salt ) || '' === constant( $salt ) || 'put your unique phrase here' === constant( $salt ) ) {
-		vl_finding( $inventory, 'default-salts', 'Authentication keys/salts are missing or still the defaults', 'high', $config_file,
-			"$salt is not set to a unique value. Generate new ones: https://api.wordpress.org/secret-key/1.1/salt/" );
-		break;
+		$config['default_salts'][] = $salt;
 	}
 }
-if ( is_file( $config_file ) ) {
-	$perms = fileperms( $config_file ) & 0777;
-	if ( $perms & 0004 ) {
-		vl_finding( $inventory, 'wp-config-world-readable', 'wp-config.php is readable by all users on the server', 'medium',
-			$config_file, sprintf( 'Permissions %o; use 640 or 600 (shared hosting exposes DB credentials otherwise).', $perms ) );
-	}
-	if ( $perms & 0002 ) {
-		vl_finding( $inventory, 'wp-config-world-writable', 'wp-config.php is writable by all users', 'high', $config_file,
-			sprintf( 'Permissions %o.', $perms ) );
-	}
-}
+$config['file']             = $config_file;
+$config['file_mode']        = is_file( $config_file ) ? sprintf( '%04o', fileperms( $config_file ) & 0777 ) : null;
+$config['base_prefix']      = $wpdb->base_prefix;
+$config['debug_log_public'] = true === $config['WP_DEBUG_LOG'] && file_exists( WP_CONTENT_DIR . '/debug.log' );
+$inventory['environment']['wpConfig'] = $config;
 
 /* ------------------------------------------------------------------ users */
 
@@ -585,14 +761,6 @@ $admin_logins = array_values( array_unique( array_map( function ( $u ) {
 	return $u->user_login;
 }, $admins ) ) );
 $inventory['environment']['administrators'] = array( 'count' => count( $admin_logins ), 'logins' => $admin_logins );
-if ( array_intersect( array( 'admin', 'administrator', 'root', 'test' ), array_map( 'strtolower', $admin_logins ) ) ) {
-	vl_finding( $inventory, 'guessable-admin-login', 'An administrator uses a guessable username', 'medium', 'users',
-		'Usernames like "admin" are the first target of brute-force attacks.' );
-}
-if ( count( $admin_logins ) > 5 ) {
-	vl_finding( $inventory, 'many-admins', count( $admin_logins ) . ' administrator accounts', 'low', 'users',
-		'Every admin account is a takeover path; review whether all are needed.' );
-}
 
 /* ------------------------------------------------------------------ output */
 

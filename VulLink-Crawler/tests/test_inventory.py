@@ -47,3 +47,48 @@ def test_report_shows_status_update_and_inventory_sections():
 def test_database_servers_map_to_vullink_products():
     assert vullink.SERVER_PRODUCTS["mariadb"] == [("mariadb", ["mariadb"])]
     assert vullink.SERVER_PRODUCTS["mysql"] == [("mysql", ["oracle"])]
+
+
+def test_bundled_libraries_become_matchable_components():
+    result = inventory.load(FIXTURE)
+    lib = result.components["library:phpmailer/phpmailer"]
+    assert lib.version == "6.8.0" and lib.details["in"] == ["plugin:some-plugin"]
+    assert vullink.products_for(lib) == [("composer:phpmailer/phpmailer", None)]
+    vullink.build_query("composer:phpmailer/phpmailer", None)   # "/" passes the query encoder
+
+
+def test_same_library_in_two_versions_and_hostile_names(tmp_path):
+    data = json.loads(FIXTURE.read_text())
+    data["libraries"] += [
+        {"ecosystem": "composer", "name": "phpmailer/phpmailer", "version": "6.8.0", "in": "theme:t"},
+        {"ecosystem": "composer", "name": "PHPMailer/PHPMailer", "version": "5.2.0", "in": "plugin:old"},
+        {"ecosystem": "composer", "name": "x' OR 1=1 //", "version": "1.0", "in": "plugin:evil"},
+    ]
+    path = tmp_path / "inv.json"
+    path.write_text(json.dumps(data))
+    result = inventory.load(path)
+    assert result.components["library:phpmailer/phpmailer"].details["in"] == ["plugin:some-plugin", "theme:t"]
+    old = result.components["library:phpmailer/phpmailer@5.2.0"]
+    assert old.version == "5.2.0" and vullink.products_for(old) == [("composer:phpmailer/phpmailer", None)]
+    assert any("skipped invalid library" in e for e in result.errors)
+    assert not any("OR" in k for k in result.components)
+
+
+def test_javascript_libraries_map_to_npm_products(tmp_path):
+    data = json.loads(FIXTURE.read_text())
+    data["libraries"] += [
+        {"ecosystem": "npm", "name": "jquery", "version": "1.12.4", "in": "plugin:old-slider", "file": "js/jquery.min.js"},
+        {"ecosystem": "npm", "name": "@fancyapps/fancybox", "version": "3.5.7", "in": "theme:t", "file": "a.js"},
+        {"ecosystem": "npm", "name": "<script>", "version": "1.0", "in": "plugin:evil"},
+    ]
+    path = tmp_path / "inv.json"
+    path.write_text(json.dumps(data))
+    result = inventory.load(path)
+    jq = result.components["library:js:jquery"]
+    assert jq.version == "1.12.4" and vullink.products_for(jq) == [("npm:jquery", None)]
+    assert "js/jquery.min.js in plugin:old-slider" in jq.evidence[0].detail
+    assert any("Node.js-only" in n for n in jq.notes)
+    fancy = result.components["library:js:@fancyapps/fancybox"]
+    vullink.build_query(vullink.products_for(fancy)[0][0], None)      # scoped name passes the encoder
+    assert any("skipped invalid library: npm:<script>" in e for e in result.errors)
+    assert "1 Composer packages, 2 JavaScript libraries" in report.render(result, matched=False)

@@ -11,7 +11,7 @@ import secrets
 from typing import Iterable
 
 from ..http import Fetcher
-from ..models import Evidence, Finding, ScanResult
+from ..models import Evidence, ScanResult
 from . import parsers as p
 
 
@@ -50,51 +50,62 @@ def enumerate_plugins(result: ScanResult, fetcher: Fetcher, slugs: Iterable[str]
 
 def check_core_files(result: ScanResult, fetcher: Fetcher) -> None:
     resp = fetcher.get("/readme.html")
+    if resp is not None:
+        result.facts["http.readme_html"] = bool(resp.ok and "wordpress" in resp.text.lower())
     if resp and resp.ok and "wordpress" in resp.text.lower():
-        result.findings.append(Finding("readme-html", "WordPress readme.html is publicly accessible", "info", resp.url,
-                                       "Reveals that the site runs WordPress; older versions also reveal the version."))
         ver = p.readme_html_version(resp.text)
         if ver:
             result.component("core", "wordpress", "WordPress").add(Evidence("readme.html", resp.url, ver, "medium"))
 
 
-def config_checks(result: ScanResult, fetcher: Fetcher) -> None:
-    resp = fetcher.get("/xmlrpc.php")
-    if resp and resp.status == 405 and "XML-RPC server accepts POST requests only" in resp.text:
-        result.findings.append(Finding(
-            "xmlrpc-enabled", "XML-RPC is enabled", "low", resp.url,
-            "Allows brute-force amplification (system.multicall) and pingback abuse if not needed."))
+WP_CONFIG_BACKUPS = ("/wp-config.php.bak", "/wp-config.php~", "/wp-config.old", "/wp-config.php.save",
+                     "/wp-config.txt", "/.wp-config.php.swp")
 
-    resp = fetcher.get("/wp-json/wp/v2/users")
-    if resp and resp.ok and resp.text.lstrip().startswith("["):
-        users = re.findall(r'"slug"\s*:\s*"([^"]{1,60})"', resp.text)
-        if users:
-            result.findings.append(Finding(
-                "user-enumeration-rest", "Usernames are listed by the REST API", "medium", resp.url,
-                f"{len(users)} user slug(s) exposed: {', '.join(sorted(set(users))[:10])}"))
+
+def config_checks(result: ScanResult, fetcher: Fetcher) -> None:
+    """Probe configuration-relevant paths and record the answers as ruleset facts (rules/default.yaml).
+    A fact is only set when the request got an answer, so failed requests count as "not checked"."""
+    facts = result.facts
+
+    resp = fetcher.get("/xmlrpc.php")
+    if resp is not None:
+        facts["http.xmlrpc_reachable"] = resp.status == 405 and "XML-RPC server accepts POST requests only" in resp.text
+
+    users, answered = set(), False
+    # /wp-json/ only works with pretty permalinks; ?rest_route= works on every site.
+    for path in ("/wp-json/wp/v2/users", "/?rest_route=/wp/v2/users"):
+        resp = fetcher.get(path)
+        if resp is None:
+            continue
+        answered = True
+        if resp.ok and resp.text.lstrip().startswith("["):
+            users.update(re.findall(r'"slug"\s*:\s*"([^"]{1,60})"', resp.text))
+            break
+    if answered:
+        facts["http.rest_users"] = sorted(users)
 
     resp = fetcher.get("/?author=1", allow_redirects=False)
-    if resp and resp.status in (301, 302) and "/author/" in resp.headers.get("location", ""):
-        result.findings.append(Finding(
-            "user-enumeration-author", "Usernames can be enumerated via ?author=N", "medium", resp.url,
-            f"Redirects to {resp.headers.get('location')}"))
+    if resp is not None:
+        redirect = resp.status in (301, 302) and "/author/" in resp.headers.get("location", "")
+        # plain permalinks: no redirect, the author archive is served directly (body class "author-<slug>")
+        archive = resp.ok and re.search(r'<body[^>]*class="[^"]*\bauthor-[a-z0-9_.-]+', resp.text) is not None
+        facts["http.author_enumeration"] = bool(redirect or archive)
 
     resp = fetcher.get("/wp-content/uploads/")
-    if resp and resp.ok and "<title>Index of" in resp.text:
-        result.findings.append(Finding(
-            "directory-listing-uploads", "Directory listing is enabled for /wp-content/uploads/", "medium", resp.url,
-            "Anyone can browse all uploaded files."))
+    if resp is not None:
+        facts["http.uploads_listing"] = bool(resp.ok and "<title>Index of" in resp.text)
 
     resp = fetcher.get("/wp-content/debug.log")
-    if resp and resp.ok and re.search(r"PHP (Notice|Warning|Fatal error|Deprecated)", resp.text[:20000]):
-        result.findings.append(Finding(
-            "debug-log-exposed", "debug.log is publicly readable", "high", resp.url,
-            "PHP error log may leak file paths, plugin details and sometimes credentials. Content not stored."))
+    if resp is not None:
+        facts["http.debug_log_exposed"] = bool(
+            resp.ok and re.search(r"PHP (Notice|Warning|Fatal error|Deprecated)", resp.text[:20000]))
 
-    for path in ("/wp-config.php.bak", "/wp-config.php~", "/wp-config.old", "/wp-config.php.save",
-                 "/wp-config.txt", "/.wp-config.php.swp"):
+    backups, answered = [], False
+    for path in WP_CONFIG_BACKUPS:
         resp = fetcher.get(path)
-        if resp and resp.ok and "DB_PASSWORD" in resp.text:
-            result.findings.append(Finding(
-                "wp-config-backup", "A wp-config.php backup is publicly readable", "high", resp.url,
-                "Contains database credentials and secret keys. Content not stored - remove the file and rotate secrets."))
+        if resp is not None:
+            answered = True
+            if resp.ok and "DB_PASSWORD" in resp.text:   # content is never stored, only the URL
+                backups.append(resp.url)
+    if answered:
+        facts["http.wp_config_backups"] = backups

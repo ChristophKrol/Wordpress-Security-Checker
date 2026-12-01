@@ -9,7 +9,7 @@ import json
 from typing import Optional
 
 from ..http import Fetcher, Response
-from ..models import Evidence, Finding, ScanResult
+from ..models import Evidence, ScanResult
 from . import parsers as p
 
 MAX_NAMESPACE_PROBES = 10
@@ -45,7 +45,26 @@ def analyse_page(result: ScanResult, resp: Response) -> None:
         result.is_wordpress = True
 
 
+def header_facts(result: ScanResult, resp: Response) -> None:
+    """Response headers of the start page as ruleset facts (what every visitor receives)."""
+    h = resp.headers
+    https = resp.url.lower().startswith("https://")
+    csp = h.get("content-security-policy", "").lower()
+    result.facts.update({
+        "http.https": https,
+        "http.hsts": bool(h.get("strict-transport-security")) if https else None,
+        "http.nosniff": h.get("x-content-type-options", "").strip().lower() == "nosniff",
+        "http.frame_protection": bool(h.get("x-frame-options")) or "frame-ancestors" in csp,
+        "http.csp": bool(csp),
+        "http.referrer_policy": bool(h.get("referrer-policy")),
+        "http.x_powered_by": h.get("x-powered-by", ""),
+        "http.server_banner": h.get("server", ""),
+        "http.server_banner_has_version": any(ch.isdigit() for ch in h.get("server", "")),
+    })
+
+
 def check_headers(result: ScanResult, resp: Response) -> None:
+    header_facts(result, resp)
     for slug, name, ver, header in p.server_software(resp.headers):
         comp = result.component("server", slug, name)
         comp.add(Evidence("header", header, ver, "high" if ver else "low"))
@@ -56,10 +75,7 @@ def check_headers(result: ScanResult, resp: Response) -> None:
             if note not in comp.notes:
                 comp.notes.append(note)
     cdn = p.cdn_in_front(resp.headers)
-    if cdn:
-        result.findings.append(Finding(
-            "cdn-detected", f"Site is served through {cdn}", "info", resp.url,
-            "Server headers may describe the CDN, not the origin server; server versions may be hidden."))
+    result.facts["http.cdn"] = cdn or ""
     if p.rest_root_from_link_header(resp.headers.get("link")):
         result.is_wordpress = True
 

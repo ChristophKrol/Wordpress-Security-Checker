@@ -1,4 +1,5 @@
 from wpcrawler.cli import main
+from wpcrawler.rules import engine as rules
 from wpcrawler.scanner import ScanOptions, normalise_target, scan
 
 
@@ -33,8 +34,12 @@ def test_default_scan_fingerprints_fake_site(fake_site):
 
 def test_aggressive_scan_finds_config_issues(fake_site):
     result = scan(fake_site, ScanOptions(delay=0, aggressive=True, plugin_slugs=["akismet", "contact-form-7"]))
+    assert result.facts["http.xmlrpc_reachable"] is True and result.facts["http.debug_log_exposed"] is False
+    rules.apply(result)
     ids = {f.id for f in result.findings}
-    assert {"xmlrpc-enabled", "user-enumeration-rest", "user-enumeration-author"} <= ids
+    assert {"xmlrpc-enabled", "user-enumeration-rest", "user-enumeration-author", "site-not-https"} <= ids
+    assert "debug-log-exposed" not in ids
+    assert "default-salts" in result.rules["unchecked"]          # server-only rule: not checked, not passed
     assert "plugin:akismet" not in result.components     # 404 -> not reported
 
 

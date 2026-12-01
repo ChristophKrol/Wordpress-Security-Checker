@@ -46,7 +46,7 @@ Politeness defaults: 1 s between requests (`--delay`), max 300 requests per scan
 | Mode | Requests | Detects |
 |---|---|---|
 | default | start page + up to 4 internal pages, `/feed/`, REST index (`/wp-json/`), `readme.txt` / `style.css` of components already seen | core version (generator meta, feed, `wp-includes` asset versions), plugins and themes (asset paths, generator tags, HTML comments, REST namespaces), plugin/theme versions, parent themes, server software from headers |
-| `--aggressive` | + `readme.txt` probe per slug in `--plugin-list`, `readme.html`, `xmlrpc.php`, user enumeration, `uploads/` listing, `debug.log`, `wp-config.php` backups | admin-only plugins invisible on the front end, configuration findings |
+| `--aggressive` | + `readme.txt` probe per slug in `--plugin-list`, `readme.html`, `xmlrpc.php`, user enumeration, `uploads/` listing, `debug.log`, `wp-config.php` backups | admin-only plugins invisible on the front end, configuration facts (see Configuration rules) |
 
 Every detected version carries its evidence and a confidence (`high` = readme/style.css/generator,
 `medium` = asset `?ver=`, `low` = indirect). The strongest evidence wins; disagreeing versions are reported as
@@ -57,6 +57,10 @@ that they are reachable.
 
 Components map to VulLink products: plugins to `wp-plugin:<slug>`, themes to `wp-theme:<slug>`, core to
 `wordpress`, and server software to NVD CPE products filtered by vendor (`apache` to `http_server`, ...).
+With a server inventory (`wpcrawler match`), libraries bundled in plugins and themes become `library`
+components: Composer packages map to `composer:<vendor/package>`, JavaScript libraries (`js:<name>`) to
+`npm:<name>` (GitHub Advisory Database). npm advisories sometimes concern Node.js-only code (HTTP adapters,
+server rendering) that a browser copy never runs; the report notes that.
 NVD data linked via `SAME_AS` is used as well. Each vulnerability gets a status:
 
 - `affected`: the detected version is inside an affected range, reported with `upgrade_to` (the
@@ -73,6 +77,36 @@ Caveats:
 - Values read from websites are untrusted. They are validated and encoded as Cypher `\uXXXX` escapes before
   they go into a query (see `matching/vullink.py`).
 
+## Configuration rules
+
+Configuration problems (debug output, file permissions, user enumeration, missing security headers, ...) are
+not version-based, so they are checked with a small ruleset instead of the vulnerability graph. Scans and
+inventories only collect **facts**; the rules in `src/wpcrawler/rules/default.yaml` turn them into findings:
+
+```yaml
+- id: wp-config-world-readable
+  title: wp-config.php is readable by all users on the server
+  severity: medium                       # info | low | medium | high
+  where: "{wp.config_file}"              # {fact} placeholders work in title, where, detail, fix
+  when: {fact: wp.config_mode, any_bits: "0004"}
+  detail: "Permissions {wp.config_mode}"
+  fix: chmod 640 wp-config.php
+```
+
+Conditions: `{fact: <name>, <operator>: <value>}`, combined with `all: [...]` / `any: [...]`. Operators:
+`equals`, `not_equals`, `in`, `intersects`, `nonempty`, `version_lt`, `version_gte`, `gt`, `lt`, `any_bits`.
+
+| Facts | Collected by |
+|---|---|
+| `wp.*` (wp-config, users, inactive plugins/themes), `php.*`, `integrity.*` | server inventory (`wpcrawler match`) |
+| `http.*` headers (HTTPS, HSTS, frame protection, Server/X-Powered-By banners, CDN) | every `wpcrawler scan` |
+| `http.*` probes (XML-RPC, user enumeration, uploads listing, debug.log, wp-config backups, readme.html) | `wpcrawler scan --aggressive` |
+
+A rule whose facts were not collected is reported as **not checked**, never as passed. The report shows how
+many rules were checked; run both a scan and a server inventory to cover all of them. The collected facts are in
+the JSON output (`"facts"`), which helps when writing rules. `--rules my-rules.yaml` replaces the built-in set
+(copy `default.yaml` as a starting point); invalid rules are rejected with an error.
+
 ## Layout
 
 ```
@@ -83,6 +117,9 @@ src/wpcrawler/
   http.py             polite single-host fetcher (delay, budget, size cap)
   models.py           Component / Evidence / Finding / ScanResult
   report.py           console report
+  rules/
+    engine.py         ruleset loader + evaluator (facts -> findings)
+    default.yaml      built-in configuration rules
   fingerprint/
     parsers.py        pure parsing of HTML, headers, readme.txt, style.css, feeds
     passive.py        default-mode detectors

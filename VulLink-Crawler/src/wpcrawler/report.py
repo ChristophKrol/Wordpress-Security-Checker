@@ -34,6 +34,8 @@ def render(result: ScanResult, matched: bool, max_listed: int = 10) -> str:
         status = f" ({d['status']})" if d.get("status") and d["status"] != "active" else ""
         update = f"  -> update available: {d['updateVersion']}" if d.get("updateVersion") else ""
         out.append(f"  {c['type']:<7} {c['slug']}{name}: {ver}{conf}{status}{conflict}{update}")
+        if c["type"] == "library" and d.get("in"):
+            out.append(f"          in: {', '.join(d['in'])}")
         for note in c.get("notes", []):
             out.append(f"          note: {note}")
     out.append("")
@@ -86,11 +88,20 @@ def render(result: ScanResult, matched: bool, max_listed: int = 10) -> str:
 
     out.append("Configuration findings")
     if not result.findings:
-        out.append("  none" + ("" if result.mode in ("aggressive", "server-inventory") else " (most checks need --aggressive)"))
+        out.append("  none")
     for f in sorted(result.findings, key=lambda f: SEV_ORDER.get(f.severity, 9)):
-        out.append(f"  [{f.severity.upper()}] {f.title} - {f.url}")
+        out.append(f"  [{f.severity.upper()}] {f.title}" + (f" - {f.url}" if f.url else ""))
         if f.detail:
             out.append(f"         {f.detail}")
+        if f.fix:
+            out.append(f"         fix: {f.fix}")
+    if result.rules:
+        unchecked = result.rules.get("unchecked", [])
+        hint = {"server-inventory": "these need the website scan (wpcrawler scan --aggressive)",
+                "aggressive": "these need a server inventory (wpcrawler match)"}.get(
+            result.mode, "these need --aggressive or a server inventory")
+        out.append(f"  ({result.rules.get('checked', 0)} rules checked"
+                   + (f", {len(unchecked)} not checked: {hint}" if unchecked else "") + ")")
 
     extra = result.extra or {}
     if extra:
@@ -109,8 +120,11 @@ def render(result: ScanResult, matched: bool, max_listed: int = 10) -> str:
         libs = extra.get("libraries", [])
         if libs:
             owners = sorted({lib["in"] for lib in libs})
-            out += ["", f"Bundled libraries: {len(libs)} Composer packages in {len(owners)} plugin(s)/theme(s)",
-                    "  not checked: VulLink has no source for PHP library advisories yet (see JSON 'extra.libraries')"]
+            comps = [c for c in result.components.values() if c.type == "library"]
+            n_js = sum(1 for c in comps if c.details.get("ecosystem") == "npm")
+            out += ["", f"Bundled libraries: {len(comps) - n_js} Composer packages, {n_js} JavaScript libraries "
+                        f"in {len(owners)} plugin(s)/theme(s)",
+                    "  checked against the GitHub Advisory Database (listed as 'library' above, JavaScript as js:<name>)"]
         pkgs = extra.get("packages", [])
         if pkgs:
             out += ["", "OS packages (versions incl. distro patch level):"]

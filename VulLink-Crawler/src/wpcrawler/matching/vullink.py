@@ -18,7 +18,7 @@ from . import version as v
 log = logging.getLogger("wpcrawler.matching")
 
 DEFAULT_API_URL = "http://localhost:8001/api/v1"
-SAFE_VALUE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,120}$")
+SAFE_VALUE = re.compile(r"^[a-z0-9][a-z0-9._:/@-]{0,160}$")
 
 # Detected server software -> (VulLink productName, allowed vendor names)
 SERVER_PRODUCTS: Dict[str, List[Tuple[str, List[str]]]] = {
@@ -47,6 +47,9 @@ def products_for(comp: Component) -> List[Tuple[str, Optional[List[str]]]]:
         return [(f"wp-plugin:{comp.slug}", None)]
     if comp.type == "theme":
         return [(f"wp-theme:{comp.slug}", None)]
+    if comp.type == "library":  # Composer package or JS library bundled in a plugin/theme (GitHub Advisory Database)
+        prefix = "npm" if comp.details.get("ecosystem") == "npm" else "composer"
+        return [(f"{prefix}:{comp.details.get('package', comp.slug)}", None)]
     return SERVER_PRODUCTS.get(comp.slug, [])
 
 
@@ -61,10 +64,15 @@ def build_query(product: str, vendors: Optional[List[str]]) -> str:
         "OPTIONAL MATCH (alias:Product)-[:SAME_AS]->(p) "
         "WITH [p] + collect(DISTINCT alias) AS prods UNWIND prods AS prod "
         "MATCH (vuln:Vulnerability)-[r:AFFECTS]->(prod) "
-        "RETURN vuln.vulnID AS id, vuln.cveID AS cve, coalesce(vuln.wfTitle, left(vuln.description, 200)) AS title, "
+        "RETURN vuln.vulnID AS id, vuln.cveID AS cve, "
+        # Libraries: GitHub's summary describes the library; Wordfence's title the plugin that bundles it.
+        "CASE WHEN prod.productType IN ['composer-package', 'npm-package'] "
+        "THEN coalesce(vuln.ghsaSummary, vuln.wfTitle, left(vuln.description, 200)) "
+        "ELSE coalesce(vuln.wfTitle, vuln.ghsaSummary, left(vuln.description, 200)) END AS title, "
         "vuln.wfCvssScore AS wfCvss, vuln.v3baseScore AS nvdCvss, "
-        "coalesce(vuln.wfCvssRating, vuln.v3baseSeverity) AS severity, vuln.cisaKEV AS kev, "
-        "vuln.wfURLs AS links, r.versionRanges AS ranges, r.affectedVersion AS exact, "
+        "coalesce(vuln.wfCvssRating, vuln.v3baseSeverity, vuln.ghsaSeverity) AS severity, vuln.cisaKEV AS kev, "
+        "coalesce(vuln.wfURLs, []) + coalesce(vuln.ghsaURLs, []) AS links, "
+        "r.versionRanges AS ranges, r.affectedVersion AS exact, "
         "r.patchedVersions AS patched, r.patched AS hasPatch, prod.productName AS product, "
         "r.vendorRanges AS vendorRanges, r.vendorVersions AS vendorVersions "
         "LIMIT 5000"

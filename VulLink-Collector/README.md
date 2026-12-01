@@ -81,13 +81,19 @@ Run WP-CLI as the user that owns the WordPress files, not as root.
 | Plugins incl. inactive | `wp plugin list` + plugin headers (status, update available, non-wordpress.org `Update URI`) | yes |
 | Must-use plugins, drop-ins | `get_mu_plugins()`, `get_dropins()` | mu-plugins yes (if public slug); drop-ins listed |
 | Themes incl. inactive, parent themes | `wp theme list` | yes |
-| PHP | `PHP_VERSION`, php.ini security settings | yes |
+| PHP used by the website | loopback request (`X-Powered-By`), PHP handler in `.htaccess`, php-fpm socket in the web server config for this folder, mod_php, running php-fpm; CLI version as fallback | yes |
+| PHP settings | php.ini security settings (of the CLI PHP) | configuration rules |
 | MySQL / MariaDB | `SELECT VERSION()` | yes (not detectable from outside) |
 | Web server | `apache2 -v`, `httpd -v`, `nginx -v`, `lshttpd -v`, else the OS package | yes |
 | OS packages with distro patch level | `dpkg-query`, `rpm`, `apk` | listed (no distro security data in VulLink yet) |
-| Bundled Composer libraries | `vendor/composer/installed.json` in plugins/themes | listed (no PHP library advisories in VulLink yet) |
-| Integrity | `wp core verify-checksums`, `wp plugin verify-checksums --all`, PHP files in `uploads/` | findings |
-| Configuration | `wp-config.php` constants, default salts, file permissions, XML-RPC, admin accounts | findings |
+| Bundled Composer libraries | `vendor/composer/installed.json` in plugins/themes | yes (GitHub Advisory Database) |
+| Bundled JavaScript libraries | version banners in `.js` files of plugins/themes (35 libraries: jQuery, Bootstrap, lodash, Swiper, ...), version markers in minified files, versions in file names, shipped `node_modules/*/package.json` | yes (GitHub Advisory Database, npm) |
+| Integrity | `wp core verify-checksums`, `wp plugin verify-checksums --all`, PHP files in `uploads/` | configuration rules |
+| Configuration | `wp-config.php` constants, names of default salts (never values), file permissions, XML-RPC, admin accounts | configuration rules |
+
+The collector records facts and doesn't judge them. `wpcrawler match` evaluates them with the crawler's
+configuration ruleset (`VulLink-Crawler/src/wpcrawler/rules/default.yaml`), so rules can change without
+touching the servers.
 
 ## Things to know
 
@@ -95,8 +101,14 @@ Run WP-CLI as the user that owns the WordPress files, not as root.
   cache their result in a transient, just like opening the WordPress dashboard does.
 - **The inventory is sensitive.** It contains server paths, administrator usernames and the exact versions
   of everything installed: a map for an attacker. Don't commit it or send it around unencrypted.
-- **CLI PHP may differ from the web server's PHP.** The reported PHP version is the one running WP-CLI.
-  If the site uses php-fpm in another version, check Tools > Site Health > Info > Server.
+- **CLI PHP may differ from the web server's PHP.** The collector looks for the PHP the website really uses
+  (strongest evidence first: `X-Powered-By` of a request to the site, `.htaccess` handler, web server config
+  for this folder, mod_php, the only running php-fpm) and reports it with its source; the CLI version is kept
+  in `details.cliVersion`. If nothing is found (e.g. `expose_php` off and no `shell_exec`), the CLI version is
+  used and the report says so; then check Tools > Site Health > Info > Server.
+- **JavaScript detection is best effort.** Some minified builds carry no version at all (slick.min.js,
+  popper.js 1.x, axios 1.x); those are only found when the version is part of the file name. Up to 3000 `.js`
+  files per plugin/theme are read (first 4 KB; whole files only when named after a known library).
 - **Distribution packages** (Debian, Ubuntu, RHEL) backport security fixes without changing the upstream
   version. The package version with its distro suffix is included so you can check the distro's security tracker.
 - **Separate hosts and containers.** If the database or web server runs on another host or container, the

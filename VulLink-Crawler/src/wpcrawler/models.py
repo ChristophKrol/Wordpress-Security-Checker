@@ -18,7 +18,7 @@ class Evidence:
 
 @dataclass
 class Component:
-    type: str                      # "core" | "plugin" | "theme" | "server"
+    type: str                      # "core" | "plugin" | "theme" | "server" | "library" (server inventory)
     slug: str                      # plugin/theme slug, "wordpress", or server product (e.g. "apache")
     name: Optional[str] = None
     evidence: List[Evidence] = field(default_factory=list)
@@ -79,6 +79,7 @@ class Finding:
     severity: str                  # "info" | "low" | "medium" | "high"
     url: str
     detail: str = ""
+    fix: str = ""
 
 
 @dataclass
@@ -94,6 +95,8 @@ class ScanResult:
     requests_made: int = 0
     errors: List[str] = field(default_factory=list)
     extra: Dict[str, Any] = field(default_factory=dict)  # server inventory: packages, libraries, integrity
+    facts: Dict[str, Any] = field(default_factory=dict)  # configuration facts for the ruleset ("wp.debug": True)
+    rules: Dict[str, Any] = field(default_factory=dict)  # ruleset summary: checked / unchecked rule ids
 
     def component(self, type_: str, slug: str, name: Optional[str] = None) -> Component:
         key = f"{type_}:{slug}"
@@ -104,7 +107,7 @@ class ScanResult:
         return self.components[key]
 
     def to_dict(self) -> Dict[str, Any]:
-        order = {"core": 0, "server": 1, "theme": 2, "plugin": 3}
+        order = {"core": 0, "server": 1, "theme": 2, "plugin": 3, "library": 4}
         comps = sorted(self.components.values(), key=lambda c: (order.get(c.type, 9), c.slug))
         return {
             "target": self.target,
@@ -117,5 +120,7 @@ class ScanResult:
             "restNamespaces": self.rest_namespaces,
             "requestsMade": self.requests_made,
             "errors": self.errors,
+            "facts": self.facts,
+            "rules": self.rules,
             **({"extra": self.extra} if self.extra else {}),
         }

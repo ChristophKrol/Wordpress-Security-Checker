@@ -16,13 +16,25 @@ from pathlib import Path
 
 from . import report
 from .matching import vullink
+from .rules import engine as rules
 from .scanner import ScanOptions, scan
 
 AUTH_TEXT = ("--aggressive probes many paths and counts as a security scan. Only use it on sites you own or "
              "have written permission to test, and confirm with --authorized.")
 
 
+def _load_rules(args: argparse.Namespace):
+    try:
+        return rules.load(args.rules)
+    except (OSError, rules.RuleError, ValueError) as exc:
+        print(f"Cannot load rules: {exc}", file=sys.stderr)
+        return None
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
+    ruleset = _load_rules(args)
+    if ruleset is None:
+        return 2
     if args.aggressive and not args.authorized:
         print(AUTH_TEXT, file=sys.stderr)
         return 2
@@ -48,8 +60,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
             matched = True
         except Exception as exc:  # API down etc.: still report the fingerprint
             result.errors.append(f"VulLink matching failed: {exc}")
+    rules.apply(result, ruleset)
 
-    if args.json:
+    if args.json and args.json != "-":
         Path(args.json).write_text(json.dumps(result.to_dict(), indent=2, default=str))
     if args.json != "-":
         print(report.render(result, matched))
@@ -62,6 +75,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 def cmd_match(args: argparse.Namespace) -> int:
     from . import inventory
+    ruleset = _load_rules(args)
+    if ruleset is None:
+        return 2
     try:
         result = inventory.load(args.inventory)
     except (OSError, ValueError) as exc:
@@ -73,6 +89,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         matched = True
     except Exception as exc:
         result.errors.append(f"VulLink matching failed: {exc}")
+    rules.apply(result, ruleset)
     if args.json:
         Path(args.json).write_text(json.dumps(result.to_dict(), indent=2, default=str))
     print(report.render(result, matched))
@@ -115,12 +132,14 @@ def main(argv=None) -> int:
     s.add_argument("--insecure", action="store_true", help="do not verify TLS certificates")
     s.add_argument("--no-match", action="store_true", help="fingerprint only, skip VulLink lookup")
     s.add_argument("--api", default=vullink.DEFAULT_API_URL, help=f"VulLink API (default {vullink.DEFAULT_API_URL})")
+    s.add_argument("--rules", metavar="FILE", help="configuration ruleset (default: built-in rules/default.yaml)")
     s.set_defaults(func=cmd_scan)
 
     m = sub.add_parser("match", help="match a server inventory (VulLink-Collector output) against VulLink")
     m.add_argument("inventory", help="inventory.json produced by: wp eval-file collect.php")
     m.add_argument("--json", metavar="FILE", help="write the full result as JSON")
     m.add_argument("--api", default=vullink.DEFAULT_API_URL)
+    m.add_argument("--rules", metavar="FILE", help="configuration ruleset (default: built-in rules/default.yaml)")
     m.set_defaults(func=cmd_match)
 
     e = sub.add_parser("export-slugs", help="export the most vulnerable plugin slugs from VulLink")

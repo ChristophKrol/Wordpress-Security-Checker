@@ -1,0 +1,291 @@
+# Configuration ruleset: turns collected facts into findings. Syntax: see rules/engine.py.
+#
+# Facts come from two places:
+#   wp.*, php.*, integrity.*   the server inventory (VulLink-Collector, `wpcrawler match`)
+#   http.*                     the website (`wpcrawler scan`; most http.* facts need --aggressive)
+# A rule whose facts were not collected is reported as "not checked", never as passed.
+# Facts of a run are in the JSON output under "facts"; use them to write your own rules
+# (`--rules my-rules.yaml` replaces this file).
+#
+# PHP values (php.*) come from the PHP running WP-CLI. The web server's PHP can use a different
+# php.ini, so only settings that are rarely different (allow_url_include) are checked here.
+
+rules:
+
+  # ---------------------------------------------------------------- wp-config.php
+
+  - id: default-salts
+    title: Authentication keys/salts are missing or still the defaults
+    severity: high
+    where: "{wp.config_file}"
+    when: {fact: wp.default_salts, nonempty: true}
+    detail: "Not set to a unique value: {wp.default_salts}"
+    fix: Generate new keys at https://api.wordpress.org/secret-key/1.1/salt/ and replace them in wp-config.php (logs out all users).
+
+  - id: wp-config-world-writable
+    title: wp-config.php is writable by all users on the server
+    severity: high
+    where: "{wp.config_file}"
+    when: {fact: wp.config_mode, any_bits: "0002"}
+    detail: "Permissions {wp.config_mode}"
+    fix: chmod 640 wp-config.php (or 600 if the web server runs as the file owner).
+
+  - id: wp-config-world-readable
+    title: wp-config.php is readable by all users on the server
+    severity: medium
+    where: "{wp.config_file}"
+    when: {fact: wp.config_mode, any_bits: "0004"}
+    detail: "Permissions {wp.config_mode}; other accounts on the server can read the database password."
+    fix: chmod 640 wp-config.php (or 600 if the web server runs as the file owner).
+
+  - id: debug-display
+    title: WP_DEBUG is on and errors are displayed to visitors
+    severity: medium
+    where: "{wp.config_file}"
+    when:
+      all:
+        - {fact: wp.debug, equals: true}
+        - {fact: wp.debug_display, equals: true}
+    detail: Error messages reveal file paths, plugin internals and sometimes SQL queries.
+    fix: "Production: define('WP_DEBUG', false); or at least define('WP_DEBUG_DISPLAY', false);"
+
+  - id: debug-log-public-path
+    title: debug.log is written to wp-content, a publicly reachable path
+    severity: medium
+    where: wp-content/debug.log
+    when: {fact: wp.debug_log_public, equals: true}
+    fix: "Set WP_DEBUG_LOG to a path outside the web root, e.g. define('WP_DEBUG_LOG', '/var/log/wp/debug.log');"
+
+  - id: file-edit-enabled
+    title: Plugin/theme file editor is enabled
+    severity: low
+    where: "{wp.config_file}"
+    when: {fact: wp.file_edit_disabled, equals: false}
+    detail: A stolen admin login can run arbitrary PHP through the editor.
+    fix: "define('DISALLOW_FILE_EDIT', true);"
+
+  - id: auto-updates-disabled
+    title: Automatic updates are disabled
+    severity: medium
+    where: "{wp.config_file}"
+    when: {fact: wp.automatic_updater_disabled, equals: true}
+    detail: AUTOMATIC_UPDATER_DISABLED also stops automatic security releases of WordPress core.
+    fix: Remove AUTOMATIC_UPDATER_DISABLED, or make sure updates are installed by another process.
+
+  - id: default-table-prefix
+    title: Default database table prefix wp_
+    severity: info
+    where: "{wp.config_file}"
+    when: {fact: wp.table_prefix, equals: "wp_"}
+    detail: Only marginal hardening value; listed for completeness.
+    fix: Not worth changing on an existing site.
+
+  # ---------------------------------------------------------------- PHP
+
+  - id: php-eol
+    title: "PHP {php.version} no longer receives security fixes"
+    severity: high
+    where: PHP
+    when: {fact: php.version, version_lt: "8.2"}
+    detail: See https://www.php.net/supported-versions.php (update this rule when a branch reaches end of life).
+    fix: Upgrade to a supported PHP version (8.3 or newer).
+
+  - id: php-eol-soon
+    title: "PHP {php.version} reaches end of life on 31 December 2026"
+    severity: medium
+    where: PHP
+    when:
+      all:
+        - {fact: php.version, version_gte: "8.2"}
+        - {fact: php.version, version_lt: "8.3"}
+    fix: Plan the upgrade to PHP 8.3 or newer.
+
+  - id: php-allow-url-include
+    title: allow_url_include is enabled
+    severity: high
+    where: php.ini
+    when: {fact: php.allow_url_include, equals: true}
+    detail: Turns local file inclusion bugs into remote code execution.
+    fix: allow_url_include = Off
+
+  # ---------------------------------------------------------------- users
+
+  - id: guessable-admin-login
+    title: An administrator uses a guessable username
+    severity: medium
+    where: users
+    when: {fact: wp.admins, intersects: [admin, administrator, root, test, webmaster, wordpress, wpadmin]}
+    detail: Usernames like "admin" are the first target of brute-force attacks.
+    fix: Create a new administrator with a different name, move the content over, delete the old account.
+
+  - id: many-admins
+    title: "{wp.admin_count} administrator accounts"
+    severity: low
+    where: users
+    when: {fact: wp.admin_count, gt: 5}
+    detail: Every administrator account is a takeover path.
+    fix: Review whether all are needed; use the Editor role where possible.
+
+  # ---------------------------------------------------------------- installed software
+
+  - id: inactive-plugins
+    title: Inactive plugins are installed
+    severity: low
+    where: wp-content/plugins
+    when: {fact: wp.plugins_inactive, nonempty: true}
+    detail: "{wp.plugins_inactive}. Their files can still be requested directly, so their vulnerabilities still count."
+    fix: Delete plugins that are not used.
+
+  - id: inactive-themes
+    title: Inactive themes are installed
+    severity: info
+    where: wp-content/themes
+    when: {fact: wp.themes_inactive, nonempty: true}
+    detail: "{wp.themes_inactive}"
+    fix: Keep at most one default theme as a fallback, delete the rest.
+
+  # ---------------------------------------------------------------- integrity
+
+  - id: core-modified
+    title: WordPress core files differ from wordpress.org
+    severity: high
+    where: WordPress core
+    when: {fact: integrity.core_modified, equals: true}
+    detail: "{integrity.core_messages}"
+    fix: Check the files for injected code, then reinstall core (wp core download --force --skip-content).
+
+  - id: plugins-modified
+    title: Plugin files differ from wordpress.org
+    severity: high
+    where: wp-content/plugins
+    when: {fact: integrity.plugins_modified, nonempty: true}
+    detail: "{integrity.plugins_modified}: files were added, removed or changed."
+    fix: Check for backdoors, then reinstall the plugins (wp plugin install <slug> --force).
+
+  - id: php-in-uploads
+    title: PHP files found in the uploads folder
+    severity: high
+    where: wp-content/uploads
+    when: {fact: integrity.php_in_uploads, nonempty: true}
+    detail: "{integrity.php_in_uploads}. Uploads should only contain media; this is a common web shell location."
+    fix: Inspect and remove the files, and block PHP execution in uploads in the web server configuration.
+
+  # ---------------------------------------------------------------- exposure (seen from outside)
+
+  - id: wp-config-backup
+    title: A wp-config.php backup is publicly readable
+    severity: high
+    where: "{http.wp_config_backups}"
+    when: {fact: http.wp_config_backups, nonempty: true}
+    detail: Contains the database password and secret keys (content not stored).
+    fix: Delete the file, then change the database password and the salts.
+
+  - id: debug-log-exposed
+    title: debug.log is publicly readable
+    severity: high
+    where: /wp-content/debug.log
+    when: {fact: http.debug_log_exposed, equals: true}
+    detail: The PHP error log leaks file paths and plugin details, sometimes credentials (content not stored).
+    fix: Delete it, move WP_DEBUG_LOG outside the web root, and block *.log in the web server.
+
+  - id: user-enumeration-rest
+    title: Usernames are listed by the REST API
+    severity: medium
+    where: /wp-json/wp/v2/users
+    when: {fact: http.rest_users, nonempty: true}
+    detail: "Exposed: {http.rest_users}"
+    fix: Restrict the users endpoint to logged-in users (security plugin or a rest_endpoints filter).
+
+  - id: user-enumeration-author
+    title: Usernames can be enumerated via ?author=N
+    severity: medium
+    where: /?author=1
+    when: {fact: http.author_enumeration, equals: true}
+    fix: Block ?author= requests for visitors (security plugin or a web server rule).
+
+  - id: directory-listing-uploads
+    title: Directory listing is enabled for /wp-content/uploads/
+    severity: medium
+    where: /wp-content/uploads/
+    when: {fact: http.uploads_listing, equals: true}
+    detail: Anyone can browse all uploaded files, including ones that are not linked anywhere.
+    fix: "Apache: Options -Indexes; nginx: autoindex off;"
+
+  - id: xmlrpc-enabled
+    title: XML-RPC is enabled
+    severity: low
+    where: /xmlrpc.php
+    when:
+      any:
+        - {fact: wp.xmlrpc_enabled, equals: true}
+        - {fact: http.xmlrpc_reachable, equals: true}
+    detail: Allows brute-force amplification (system.multicall) and pingback abuse.
+    fix: Disable it unless Jetpack or an app needs it (add_filter('xmlrpc_enabled', '__return_false') or block the file).
+
+  - id: readme-html
+    title: WordPress readme.html is publicly accessible
+    severity: info
+    where: /readme.html
+    when: {fact: http.readme_html, equals: true}
+    detail: Reveals that the site runs WordPress.
+    fix: Delete readme.html (it comes back with core updates) or block it in the web server.
+
+  # ---------------------------------------------------------------- HTTP / headers (passive scan)
+
+  - id: site-not-https
+    title: The site is not served over HTTPS
+    severity: medium
+    where: site URL
+    when:
+      any:
+        - {fact: http.https, equals: false}
+        - {fact: wp.https, equals: false}
+    detail: Logins and cookies travel unencrypted.
+    fix: Install a certificate, switch the site URL to https:// and redirect HTTP to HTTPS.
+
+  - id: no-hsts
+    title: No Strict-Transport-Security header
+    severity: low
+    where: response headers
+    when: {fact: http.hsts, equals: false}
+    detail: Browsers may still try plain HTTP first, which allows SSL stripping.
+    fix: "Strict-Transport-Security: max-age=31536000 (add includeSubDomains once all subdomains use HTTPS)"
+
+  - id: no-frame-protection
+    title: No clickjacking protection
+    severity: low
+    where: response headers
+    when: {fact: http.frame_protection, equals: false}
+    detail: Neither X-Frame-Options nor a CSP frame-ancestors directive is set.
+    fix: "X-Frame-Options: SAMEORIGIN (or Content-Security-Policy: frame-ancestors 'self')"
+
+  - id: no-nosniff
+    title: No X-Content-Type-Options header
+    severity: info
+    where: response headers
+    when: {fact: http.nosniff, equals: false}
+    fix: "X-Content-Type-Options: nosniff"
+
+  - id: server-version-banner
+    title: The Server header reveals the software version
+    severity: low
+    where: response headers
+    when: {fact: http.server_banner_has_version, equals: true}
+    detail: "Server: {http.server_banner}"
+    fix: "Apache: ServerTokens Prod; nginx: server_tokens off;"
+
+  - id: php-version-banner
+    title: The X-Powered-By header reveals the PHP version
+    severity: low
+    where: response headers
+    when: {fact: http.x_powered_by, nonempty: true}
+    detail: "X-Powered-By: {http.x_powered_by}"
+    fix: expose_php = Off in the web server's php.ini
+
+  - id: cdn-detected
+    title: "Site is served through {http.cdn}"
+    severity: info
+    where: response headers
+    when: {fact: http.cdn, nonempty: true}
+    detail: Header-based checks describe the CDN, not the origin server; server versions may be hidden.
+    fix: Nothing to fix; check the origin server with a server inventory.
