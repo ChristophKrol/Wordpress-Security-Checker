@@ -247,11 +247,12 @@ def scope_signature(scope: str) -> str:
     return "wordpress+" + ",".join(sorted(f"{v}:{p}" for v, p in stack_products()))
 
 
-def relevance(cve: Dict, known_cves: Set[str], stack: Set[Tuple[str, str]]) -> List[str]:
-    """Why a CVE is in the WordPress scope (empty list = out of scope)."""
+def relevance(cve: Dict, known_cves, stack: Set[Tuple[str, str]]) -> List[str]:
+    """Why a CVE is in the WordPress scope (empty list = out of scope).
+    known_cves: CVE id -> sources listing it (wordfence, ghsa); a plain set counts as Wordfence."""
     reasons = set()
     if cve["id"] in known_cves:
-        reasons.add("wordfence")
+        reasons.update(known_cves[cve["id"]] if isinstance(known_cves, dict) else ["wordfence"])
     for config in cve.get("configurations", []):
         for node in config.get("nodes", []):
             for m in node.get("cpeMatch", []):

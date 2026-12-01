@@ -17,6 +17,11 @@ Every node and relationship written here carries a `sources` list (e.g. ["nvd", 
 Reloading a vulnerability from a source first detaches that source's previous relationships,
 so updates (changed CPEs, new references, ...) replace stale data instead of piling up.
 
+AFFECTS keeps each source's version data separately (src_<source>_versionRanges, src_<source>_patched, ...)
+and derives the combined fields (versionRanges, affectedVersion, patchedVersions, vendorRanges,
+vendorVersions, patched, remediation, numOfVersion) from them after every change. So when one source
+changes or withdraws its data on an edge it shares with another source, only its own part is replaced.
+
 VulnRecord = {
   "vulnID": str,
   "props": {...},                 # Vulnerability properties, always written (use source-prefixed names
@@ -54,6 +59,34 @@ EXTRA_SCHEMA = [
 
 _ADD_SOURCE = "apoc.coll.toSet(coalesce({var}.sources, []) + $source)"
 
+# Per-source version data on AFFECTS; the combined field of the same name is derived from these.
+VERSION_FIELDS = ("affectedVersion", "versionRanges", "patchedVersions", "vendorRanges", "vendorVersions")
+
+
+def _combine(var: str = "r") -> str:
+    """SET clause that rebuilds the combined AFFECTS fields from all src_<source>_* properties."""
+    parts = [
+        f"{var}.{f} = apoc.coll.toSet(apoc.coll.flatten("
+        f"[k IN keys({var}) WHERE k STARTS WITH 'src_' AND k ENDS WITH '_{f}' | {var}[k]]))"
+        for f in VERSION_FIELDS + ("remediation",)
+    ]
+    parts.append(f"{var}.patched = CASE WHEN any(k IN keys({var}) WHERE k STARTS WITH 'src_' AND k ENDS WITH '_patched') "
+                 f"THEN any(k IN keys({var}) WHERE k STARTS WITH 'src_' AND k ENDS WITH '_patched' AND {var}[k] = true) "
+                 f"ELSE null END")
+    return "SET " + ", ".join(parts) + f" SET {var}.numOfVersion = size({var}.affectedVersion)"
+
+
+# Remove one source from relationships it shares with others (and its src_ data); delete the ones only it backs.
+_DETACH_SOURCE = """
+WITH DISTINCT r WHERE r IS NOT NULL AND $source IN coalesce(r.sources, [])
+WITH r, [s IN r.sources WHERE s <> $source] AS rest
+FOREACH (_ IN CASE WHEN size(rest) = 0 THEN [1] ELSE [] END | DELETE r)
+WITH r, rest WHERE size(rest) > 0
+SET r = apoc.map.removeKeys(properties(r), [k IN keys(r) WHERE k STARTS WITH 'src_' + $source + '_'])
+SET r.sources = rest
+WITH r WHERE type(r) = 'AFFECTS'
+""" + _combine("r")
+
 
 def ensure_schema(driver) -> None:
     with driver.session() as session:
@@ -89,11 +122,7 @@ def _upsert_batch(tx, source: str, rows: List[Dict]) -> None:
         """
         UNWIND $ids AS id
         MATCH (:Vulnerability {vulnID: id})-[r:AFFECTS|EXAMPLE_OF|REFERS_TO|DISCOVERED]-()
-        WHERE $source IN coalesce(r.sources, [])
-        WITH DISTINCT r, [s IN r.sources WHERE s <> $source] AS rest
-        FOREACH (_ IN CASE WHEN size(rest) = 0 THEN [1] ELSE [] END | DELETE r)
-        FOREACH (_ IN CASE WHEN size(rest) > 0 THEN [1] ELSE [] END | SET r.sources = rest)
-        """,
+        """ + _DETACH_SOURCE,
         ids=ids, source=source,
     ).consume()
 
@@ -149,16 +178,14 @@ def _upsert_batch(tx, source: str, rows: List[Dict]) -> None:
             MERGE (p)-[:BELONGS_TO]->(vd)
         )
         MERGE (v)-[r:AFFECTS]->(p)
-        SET r.sources = {_ADD_SOURCE.format(var='r')},
-            r.affectedVersion = apoc.coll.toSet(coalesce(r.affectedVersion, []) + a.affectedVersion),
-            r.versionRanges = apoc.coll.toSet(coalesce(r.versionRanges, []) + a.versionRanges),
-            r.patchedVersions = apoc.coll.toSet(coalesce(r.patchedVersions, []) + a.patchedVersions),
-            r.vendorRanges = apoc.coll.toSet(coalesce(r.vendorRanges, []) + coalesce(a.vendorRanges, [])),
-            r.vendorVersions = apoc.coll.toSet(coalesce(r.vendorVersions, []) + coalesce(a.vendorVersions, []))
-        SET r += coalesce(a.edgeProps, {{}}),
-            r.numOfVersion = size(r.affectedVersion)
+        SET r.sources = {_ADD_SOURCE.format(var='r')}
+        SET r += apoc.map.fromPairs(
+            [f IN $fields | ['src_' + $source + '_' + f, coalesce(a[f], [])]] +
+            [k IN keys(coalesce(a.edgeProps, {{}})) | ['src_' + $source + '_' + k, a.edgeProps[k]]])
+        {_combine("r")}
         """,
         rows=[{"vulnID": r["vulnID"], "affects": r.get("affects", [])} for r in rows], source=source,
+        fields=list(VERSION_FIELDS),
     ).consume()
 
 
@@ -196,13 +223,14 @@ def remove_records(driver, source: str, vuln_ids: List[str], batch_size: int = 1
             session.run(
                 """
                 UNWIND $ids AS id
+                MATCH (:Vulnerability {vulnID: id})-[r:AFFECTS|EXAMPLE_OF|REFERS_TO|DISCOVERED]-()
+                """ + _DETACH_SOURCE,
+                ids=vuln_ids[i:i + batch_size], source=source,
+            ).consume()
+            session.run(
+                """
+                UNWIND $ids AS id
                 MATCH (v:Vulnerability {vulnID: id})
-                OPTIONAL MATCH (v)-[r:AFFECTS|EXAMPLE_OF|REFERS_TO|DISCOVERED]-()
-                WHERE $source IN coalesce(r.sources, [])
-                WITH v, r, [s IN coalesce(r.sources, []) WHERE s <> $source] AS rest
-                FOREACH (_ IN CASE WHEN r IS NOT NULL AND size(rest) = 0 THEN [1] ELSE [] END | DELETE r)
-                FOREACH (_ IN CASE WHEN r IS NOT NULL AND size(rest) > 0 THEN [1] ELSE [] END | SET r.sources = rest)
-                WITH DISTINCT v
                 SET v.sources = [s IN coalesce(v.sources, []) WHERE s <> $source]
                 WITH v WHERE size(v.sources) = 0
                 DETACH DELETE v

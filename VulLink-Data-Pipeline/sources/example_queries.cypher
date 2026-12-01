@@ -91,5 +91,14 @@ OPTIONAL MATCH (v)-[e:EXAMPLE_OF]->(w:Weakness)
 OPTIONAL MATCH (res:Researcher)-[d:DISCOVERED]->(v)
 RETURN p, a, v, e, w, res, d;
 
-// 16. Licence / attribution info for the Wordfence data
+// 16. Licence / attribution info per source (Wordfence, GitHub)
 MATCH (s:DataSource) RETURN s.name, s.copyrightNotice, s.license, s.licenseUrl, s.lastSync;
+
+// 17. PHP libraries with the most GitHub advisories (bundled by plugins via Composer)
+MATCH (v:Vulnerability)-[:AFFECTS]->(p:Product {productType: 'composer-package'})
+RETURN p.slug AS package, count(v) AS advisories ORDER BY advisories DESC LIMIT 20;
+
+// 18. Is a library version affected? (here: guzzlehttp/guzzle; compare the version against the ranges)
+MATCH (v:Vulnerability)-[r:AFFECTS]->(:Product {productName: 'composer:guzzlehttp/guzzle'})
+RETURN v.vulnID AS id, v.ghsaSummary AS title, v.ghsaSeverity AS severity, r.versionRanges AS affected,
+       r.patchedVersions AS fixedIn, v.ghsaURLs AS links ORDER BY id DESC;

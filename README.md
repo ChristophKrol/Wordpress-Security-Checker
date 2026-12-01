@@ -120,7 +120,7 @@ This starts Neo4j, the API and the frontend. After a reboot, `docker compose up 
 
 ## 3. Load Vulnerability Data
 
-The database starts empty. Load Wordfence and the WordPress-relevant part of NVD (first run takes
+The database starts empty. Load Wordfence, GitHub's PHP/Composer advisories and the WordPress-relevant part of NVD (first run takes
 about 10 minutes; later runs only fetch changes):
 
 ```bash
