@@ -1,0 +1,10 @@
+**/.venv
+**/__pycache__
+**/*.egg-info
+**/node_modules
+.git
+data
+**/.env
+**/.env.*
+!**/.env.example
+inventory*.json

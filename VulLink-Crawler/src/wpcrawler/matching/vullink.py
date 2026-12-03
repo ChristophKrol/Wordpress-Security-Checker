@@ -62,7 +62,7 @@ def build_query(product: str, vendors: Optional[List[str]]) -> str:
     return (
         f"MATCH (p:Product {{productName: {cypher_str(product)}}}) {vendor_filter}"
         "OPTIONAL MATCH (alias:Product)-[:SAME_AS]->(p) "
-        "WITH [p] + collect(DISTINCT alias) AS prods UNWIND prods AS prod "
+        "WITH p, collect(DISTINCT alias) AS aliases UNWIND [p] + aliases AS prod "
         "MATCH (vuln:Vulnerability)-[r:AFFECTS]->(prod) "
         "RETURN vuln.vulnID AS id, vuln.cveID AS cve, "
         # Libraries: GitHub's summary describes the library; Wordfence's title the plugin that bundles it.
@@ -158,7 +158,8 @@ def match_component(client: VulLinkClient, comp: Component) -> List[Dict]:
     return [e for e in results if e["status"] != "not_affected"]
 
 
-def match(result: ScanResult, api_url: str = DEFAULT_API_URL) -> None:
-    client = VulLinkClient(api_url)
+def match(result: ScanResult, api_url: str = DEFAULT_API_URL, client=None) -> None:
+    """Match all components. `client` is anything with query(cypher) -> list of dicts (default: the REST API)."""
+    client = client or VulLinkClient(api_url)
     for comp in result.components.values():
         comp.vulnerabilities = match_component(client, comp)

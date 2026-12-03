@@ -129,6 +129,11 @@ def run_nvd(driver, full: bool, max_pages: int | None, scope: str) -> None:
             log.info("NVD backfill: looked up %d Wordfence/GitHub CVEs, %d found in NVD", len(todo), found)
     missing_checked = {c: t for c, t in missing_checked.items() if known is None or c in known}
 
+    graph.upsert_data_source(driver, nvd.SOURCE, {
+        "displayName": "NVD CVE API 2.0", "url": "https://nvd.nist.gov/",
+        "lastSync": started.isoformat(), "scope": signature,
+        "attribution": "This product uses the NVD API but is not endorsed or certified by the NVD.",
+    })
     state[nvd.SOURCE] = {
         "lastModified": started.isoformat(),
         "lastRunMode": "full" if is_full else "incremental",

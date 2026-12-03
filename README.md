@@ -31,6 +31,7 @@ The project is organized into four primary components.
 | **VulLink-Data-Pipeline/** | ETL pipeline responsible for vulnerability ingestion, normalization, graph construction, and database updates. |
 | **VulLink-Crawler/** | Standalone WordPress fingerprinting crawler; matches detected core/plugin/theme/server versions against VulLink via the API. See its README. |
 | **VulLink-Collector/** | Server-side inventory (single PHP file run with WP-CLI): exact versions incl. inactive plugins, database server, packages, integrity and configuration checks. Matched with `wpcrawler match`. |
+| **VulLink-Checker/** | Check API: receives inventories over HTTPS with a token (e.g. from a MainWP Dashboard add-on) and returns vulnerabilities and configuration findings as JSON. |
 
 ## Directory Layout
 
@@ -43,6 +44,7 @@ VulLink/
 ├── VulLink-Data-Pipeline/
 ├── VulLink-Crawler/
 ├── VulLink-Collector/
+├── VulLink-Checker/
 ├── VulLink-Visualizer/
 ├── .env.example
 └── docker-compose.yml
@@ -116,6 +118,7 @@ This starts Neo4j, the API and the frontend. After a reboot, `docker compose up 
 | Local Frontend | http://localhost |
 | API Documentation | http://localhost:8001/docs |
 | Neo4j Browser (user `neo4j`, password from `.env`) | http://localhost:7474 |
+| Check API (token required, see section 6) | http://127.0.0.1:8002/v1/health |
 | Public Deployment (original authors) | http://34.129.106.249/ |
 
 ## 3. Load Vulnerability Data
@@ -159,6 +162,21 @@ cd ../VulLink-Crawler && .venv/bin/wpcrawler match ../VulLink-Collector/inventor
 Never put `collect.php` or an inventory inside the website folder; they would be downloadable.
 
 Details and alternatives: `VulLink-Collector/README.md`. The inventory contains sensitive data; don't commit or share it.
+
+## 6. Check API for Other Systems (MainWP)
+
+The Check API (`VulLink-Checker`) does the same check as `wpcrawler match`, over HTTP, for clients such as a
+MainWP Dashboard add-on. It listens on `127.0.0.1:8002` and refuses requests without a token:
+
+```bash
+docker compose run --rm checker vullink-checker token new my-dashboard   # prints the token and a config entry
+# add the printed "my-dashboard:<hash>" to CHECKER_TOKENS in .env, then
+docker compose up -d checker
+curl -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+     --data @inventory.json http://127.0.0.1:8002/v1/check
+```
+
+Expose it only through a TLS reverse proxy restricted to the Dashboard: `VulLink-Checker/README.md`.
 
 ---
 

@@ -26,14 +26,30 @@ NPM_NOTE = ("npm advisories often concern Node.js-only features (HTTP adapters, 
 
 def load(path: Union[str, Path]) -> ScanResult:
     data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if data.get("schema") != SCHEMA:
-        raise ValueError(f"{path}: not a VulLink inventory (expected schema {SCHEMA!r}, got {data.get('schema')!r})")
+    try:
+        return from_dict(data)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from None
+
+
+def from_dict(data: dict) -> ScanResult:
+    """Build a ScanResult from an already parsed inventory (e.g. received by the VulLink Check API)."""
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        got = data.get("schema") if isinstance(data, dict) else type(data).__name__
+        raise ValueError(f"not a VulLink inventory (expected schema {SCHEMA!r}, got {got!r})")
+    for key, kind in (("site", dict), ("components", list), ("libraries", list), ("findings", list),
+                      ("packages", list), ("integrity", dict), ("environment", dict), ("errors", list)):
+        if key in data and not isinstance(data[key], kind):
+            raise ValueError(f"'{key}' must be a {kind.__name__}")
 
     site = data.get("site", {})
     result = ScanResult(target=site.get("url", ""), final_url=site.get("url", ""),
                         scanned_at=data.get("collectedAt", ""), mode="server-inventory", is_wordpress=True)
 
     for c in data.get("components", []):
+        if not isinstance(c, dict):
+            result.errors.append("skipped invalid component entry")
+            continue
         type_, slug = c.get("type"), clean_slug(str(c.get("slug", "")))
         if type_ not in COMPONENT_TYPES or not slug:
             result.errors.append(f"skipped invalid component: {c.get('type')}:{c.get('slug')}")
@@ -41,12 +57,14 @@ def load(path: Union[str, Path]) -> ScanResult:
         comp = result.component(type_, slug, c.get("name"))
         version = clean_version(c.get("version"))
         comp.add(Evidence("server-inventory", c.get("source", ""), version, "high"))
-        comp.details = c.get("details") or {}
-        comp.notes.extend(n for n in c.get("notes", []) if n not in comp.notes)
+        comp.details = c.get("details") if isinstance(c.get("details"), dict) else {}
+        comp.notes.extend(n for n in (c.get("notes") or []) if isinstance(n, str) and n not in comp.notes)
 
     _add_libraries(result, data.get("libraries", []))
 
     for f in data.get("findings", []):
+        if not isinstance(f, dict):
+            continue
         result.findings.append(Finding(f.get("id", ""), f.get("title", ""), f.get("severity", "info"),
                                        f.get("url", ""), f.get("detail", "")))
 
@@ -57,7 +75,7 @@ def load(path: Union[str, Path]) -> ScanResult:
         "environment": data.get("environment", {}),
     }
     result.facts = server_facts(data)
-    result.errors.extend(data.get("errors", []))
+    result.errors.extend(str(e) for e in data.get("errors", []))
     return result
 
 
@@ -70,12 +88,15 @@ def _ini_bool(value) -> Optional[bool]:
 def server_facts(data: dict) -> dict:
     """Configuration facts for the ruleset (rules/default.yaml) from the collector's environment/integrity.
     Facts an older collector didn't record stay missing, so their rules count as "not checked"."""
-    env = data.get("environment") or {}
-    cfg = env.get("wpConfig") or {}
-    php = env.get("php") or {}
-    admins = env.get("administrators") or {}
-    integrity = data.get("integrity") or {}
-    site = data.get("site") or {}
+    def d(value) -> dict:  # inventories come from outside: tolerate wrong types instead of crashing
+        return value if isinstance(value, dict) else {}
+
+    env = d(data.get("environment"))
+    cfg = d(env.get("wpConfig"))
+    php = d(env.get("php"))
+    admins = d(env.get("administrators"))
+    integrity = d(data.get("integrity"))
+    site = d(data.get("site"))
 
     def has(d, k):
         return isinstance(d, dict) and k in d
@@ -111,7 +132,8 @@ def server_facts(data: dict) -> dict:
             facts["integrity.core_modified"] = not core["ok"]
             facts["integrity.core_messages"] = core.get("messages", [])[:5]
         if isinstance(plugins, dict) and "mismatches" in plugins:
-            facts["integrity.plugins_modified"] = sorted({m.get("plugin_name", "?") for m in plugins["mismatches"]})
+            facts["integrity.plugins_modified"] = sorted({str(m.get("plugin_name", "?")) for m in plugins["mismatches"]
+                                                          if isinstance(m, dict)})
     return {k: v for k, v in facts.items() if v is not None}
 
 
@@ -120,6 +142,8 @@ def _add_libraries(result: ScanResult, libraries: list) -> None:
     package and version (the same library can ship in several plugins, in different versions)."""
     first_version: dict = {}
     for lib in libraries:
+        if not isinstance(lib, dict):
+            continue
         name = str(lib.get("name", "")).strip().lower()
         ecosystem = lib.get("ecosystem", "composer")
         pattern = LIBRARY_NAMES.get(ecosystem)
